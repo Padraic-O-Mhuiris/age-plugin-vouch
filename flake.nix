@@ -24,9 +24,14 @@
       services.vouchd.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
     };
 
-    # The package's build runs the unit tests.
+    # The package's build runs the unit tests; vm runs vouchd against a
+    # software TPM.
     checks = forEach (pkgs: {
       package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      vm = import ./nix/test.nix {
+        inherit pkgs;
+        module = self.nixosModules.default;
+      };
     });
 
     devShells = forEach (pkgs: let
