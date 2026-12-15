@@ -1,0 +1,29 @@
+[package]
+name = "age-plugin-vouch"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "vouch"
+
+[dependencies]
+age-core = "0.13"
+age-plugin = "0.8"
+base64 = "0.23"
+bech32 = "0.12"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+hkdf = "0.13"
+hpke = { version = "0.15", default-features = false, features = ["alloc", "nistp", "chacha"] }
+libc = "0.2"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+sha2 = "0.11"
+ssh-agent-client-rs = "1.1"
+ssh-key = "0.7"
+subtle = "2"
+tss-esapi = "=8.0.0-alpha.4"
+
+[dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"] }
+rand = "0.10"
