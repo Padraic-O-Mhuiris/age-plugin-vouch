@@ -1,0 +1,54 @@
+--- a/src/context/tpm_commands/enhanced_authorization_ea_commands.rs
++++ b/src/context/tpm_commands/enhanced_authorization_ea_commands.rs
+@@ -27,6 +27,51 @@
+ use std::time::Duration;
+ 
+ impl Context {
++    /// Cause the policy to include a signed authorization, with the
++    /// expiration as TPM2_PolicySigned takes it: in seconds, and negative to
++    /// have the TPM return a ticket, which TPM2_PolicyTicket accepts in
++    /// another session until the authorization expires.
++    #[allow(clippy::too_many_arguments)]
++    pub fn policy_signed_with_expiration(
++        &mut self,
++        policy_session: PolicySession,
++        auth_object: ObjectHandle,
++        nonce_tpm: Nonce,
++        cp_hash_a: Digest,
++        policy_ref: Nonce,
++        expiration: i32,
++        signature: Signature,
++    ) -> Result<(Timeout, AuthTicket)> {
++        let mut out_timeout_ptr = null_mut();
++        let mut out_policy_ticket_ptr = null_mut();
++        ReturnCode::ensure_success(
++            unsafe {
++                Esys_PolicySigned(
++                    self.mut_context(),
++                    auth_object.into(),
++                    SessionHandle::from(policy_session).into(),
++                    self.optional_session_1(),
++                    self.optional_session_2(),
++                    self.optional_session_3(),
++                    &nonce_tpm.into(),
++                    &cp_hash_a.into(),
++                    &policy_ref.into(),
++                    expiration,
++                    &signature.try_into()?,
++                    &mut out_timeout_ptr,
++                    &mut out_policy_ticket_ptr,
++                )
++            },
++            |ret| {
++                error!("Error when sending policy signed: {:#010X}", ret);
++            },
++        )?;
++        Ok((
++            Timeout::try_from(Context::ffi_data_to_owned(out_timeout_ptr)?)?,
++            AuthTicket::try_from(Context::ffi_data_to_owned(out_policy_ticket_ptr)?)?,
++        ))
++    }
++
+     /// Cause the policy to include a signed authorization
+     #[allow(clippy::too_many_arguments)]
+     pub fn policy_signed(
