@@ -14,6 +14,16 @@
       default = pkgs.callPackage ./nix/package.nix {};
     });
 
+    # services.vouchd, with this flake's package.
+    nixosModules.default = {
+      lib,
+      pkgs,
+      ...
+    }: {
+      imports = [./nix/module.nix];
+      services.vouchd.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+    };
+
     # The package's build runs the unit tests.
     checks = forEach (pkgs: {
       package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
