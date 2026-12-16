@@ -55,7 +55,7 @@ The approver signs at step 6, and the plugin prints until when the approval stay
 
 ## What to know before relying on it
 
-- **The key can't be backed up.** Clearing the TPM loses it. Encrypt to another recipient as well.
+- **The key can't be backed up.** Clearing the TPM loses it. Encrypt to another recipient as well, a classic one: age 1.4 won't mix the `age1tag1` recipient with a post-quantum one, such as `age-keygen` now makes by default. `age-keygen -pq=false` makes a classic key.
 - **The approvers are fixed when the key is made.** A new approver needs a new key, and the files re-encrypted to it.
 - **Only ECDSA P-256 keys approve,** because TPM 2.0 verifies no Ed25519 signature.
 - **The window is per approver.** `services.vouchd.window` sets it, 60 seconds by default; the approver must also sign within it. 0 asks for every use.
