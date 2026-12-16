@@ -28,7 +28,12 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [pkgs.age pkgs.openssh];
   };
 
-  testScript = ''
+  testScript = let
+    # age 1.4's age-keygen makes a post-quantum key unless told not to,
+    # which age 1.4 won't mix with the classic age1tag1 recipient; age
+    # 1.3's knows no -pq.
+    classic = pkgs.lib.optionalString (pkgs.lib.versionAtLeast pkgs.age.version "1.4") " -pq=false";
+  in ''
     import shlex
     import time
 
@@ -44,7 +49,7 @@ pkgs.testers.runNixOSTest {
         machine.wait_for_file(f"/home/alice/{name}.sock")
         alice(f"SSH_AUTH_SOCK=~/{name}.sock ssh-add ~/{name}")
     alice('ssh-keygen -q -t ed25519 -N "" -f ~/ed')
-    alice("age-keygen -o ~/plain 2>/dev/null; age-keygen -y ~/plain >~/plain.pub")
+    alice("age-keygen${classic} -o ~/plain 2>/dev/null; age-keygen -y ~/plain >~/plain.pub")
 
     with subtest("only alice reaches vouchd"):
         machine.succeed("cp /home/alice/approver.pub /tmp/approver.pub")
