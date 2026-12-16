@@ -2,7 +2,8 @@
 # approver's signature from alice's SSH agent, stays open for the window and
 # no longer, which the TPM enforces, steps aside for age's other identities
 # with no approver to ask, and is refused by the TPM itself with no
-# signature. Only alice reaches the socket.
+# signature. It opens the stanzas both age 1.4 and age 1.3 write for its
+# recipient. Only alice reaches the socket.
 {
   pkgs,
   module,
@@ -33,6 +34,23 @@ pkgs.testers.runNixOSTest {
     # which age 1.4 won't mix with the classic age1tag1 recipient; age
     # 1.3's knows no -pq.
     classic = pkgs.lib.optionalString (pkgs.lib.versionAtLeast pkgs.age.version "1.4") " -pq=false";
+    # age as released, whatever nixpkgs' age is: for an age1tag1 recipient,
+    # 1.4 writes a p256tagv2 stanza and 1.3 a p256tag one. Both tags vendor
+    # the same Go modules, so they share a vendorHash.
+    ageAt = version: hash:
+      pkgs.age.overrideAttrs {
+        inherit version;
+        src = pkgs.fetchFromGitHub {
+          owner = "FiloSottile";
+          repo = "age";
+          tag = "v${version}";
+          inherit hash;
+        };
+        vendorHash = "sha256-cNh9U7OjoxewskX/+Ezln+U7p44g2h+Zx1dVKAaK6Ww=";
+        doCheck = false;
+      };
+    age13 = ageAt "1.3.2" "sha256-A1VUzovKWxwelSc9/xofBwTfbRil9t75fRavb5p2JlA=";
+    age14 = ageAt "1.4.0" "sha256-nigbTdhVWlG9Hc6zuMg2Fdxub3AxMul9YIlV1yGhKtA=";
   in ''
     import shlex
     import time
@@ -102,9 +120,20 @@ pkgs.testers.runNixOSTest {
     with subtest("only an ECDSA P-256 key approves"):
         alice("age-plugin-vouch --generate --approver ~/ed.pub", ok=False)
 
+    with subtest("an approval opens the p256tagv2 stanza age 1.4 writes, and the p256tag one age 1.3 wrote"):
+        for age, stanza in [("${age14}/bin/age", "p256tagv2"), ("${age13}/bin/age", "p256tag")]:
+            alice(f"echo -n {stanza}-opens | {age} -R ~/recipient -o ~/{stanza}.age")
+            header = alice(f"head -2 ~/{stanza}.age").splitlines()
+            assert header[1].startswith(f"-> {stanza} "), header
+        time.sleep(6)
+        out = alice("SSH_AUTH_SOCK=~/approver.sock ${age14}/bin/age -d -i ~/id ~/p256tagv2.age")
+        assert "p256tagv2-opens" in out and "approved, open until" in out, out
+        out = alice("${age13}/bin/age -d -i ~/id ~/p256tag.age")
+        assert "p256tag-opens" in out and "using the approval from" in out, out
+
     with subtest("the journal names each approval and each use of one"):
         journal = machine.succeed("journalctl -u vouchd")
-        assert journal.count(" approved uid ") == 3, journal
+        assert journal.count(" approved uid ") == 4, journal
         assert "used " in journal, journal
   '';
 }
