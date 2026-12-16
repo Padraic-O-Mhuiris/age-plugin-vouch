@@ -1,5 +1,7 @@
-//! The p256tag stanza that age 1.3 writes for an age1tag1 recipient,
-//! unwrapped with a key the plugin can use only for ECDH.
+//! The stanzas age writes for an age1tag1 recipient, unwrapped with a key
+//! the plugin can use only for ECDH: p256tagv2, which age 1.4 writes, and
+//! p256tag, which age 1.3 wrote. c2sp.org/age specifies p256tag under "The
+//! tagged recipient types", and C2SP pull request 402 adds p256tagv2 there.
 //!
 //! Adapted from age-plugin-yubikey's src/native.rs and
 //! src/native/p256tag.rs (https://github.com/str4d/age-plugin-yubikey),
@@ -19,12 +21,45 @@ use hpke::{Deserializable, HpkeError, Serializable, kem::SharedSecret};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-pub const STANZA_TAG: &str = "p256tag";
-pub const INVALID: &str = "invalid p256tag stanza";
-const LABEL: &str = "age-encryption.org/p256tag";
-
 type Kem = hpke::kem::DhP256HkdfSha256;
 type EncappedKey = <Kem as hpke::Kem>::EncappedKey;
+
+/// The two stanzas differ only in their names, their HPKE info, and how
+/// much of the recipient's hash their tags take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    /// p256tag, which age 1.3 wrote. Its tag takes 4 bytes of the
+    /// recipient's hash, so anyone can link the files encrypted to one
+    /// recipient by brute force, and the spec keeps it for decryption alone.
+    V1,
+    /// p256tagv2, which age 1.4 writes, its tag taking the whole hash.
+    V2,
+}
+
+impl Version {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "p256tag" => Some(Self::V1),
+            "p256tagv2" => Some(Self::V2),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::V1 => "p256tag",
+            Self::V2 => "p256tagv2",
+        }
+    }
+
+    /// The HPKE info, which salts the stanza's tag too.
+    fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "age-encryption.org/p256tag",
+            Self::V2 => "age-encryption.org/p256tagv2",
+        }
+    }
+}
 
 /// Why an [`Ecdh`] key gave no product.
 #[derive(Debug, PartialEq, Eq)]
@@ -44,23 +79,29 @@ pub trait Ecdh {
 }
 
 pub struct Line {
+    version: Version,
     tag: [u8; 4],
     enc: EncappedKey,
     body: [u8; 32],
 }
 
 impl Line {
-    /// None for another plugin's stanza; an error for a p256tag stanza that
-    /// isn't well formed.
-    pub fn parse(stanza: &Stanza) -> Option<Result<Self, ()>> {
-        (stanza.tag == STANZA_TAG).then(|| Self::parse_ours(stanza).ok_or(()))
+    /// None for another plugin's stanza; for a p256tag or p256tagv2 stanza
+    /// that isn't well formed, an error saying so.
+    pub fn parse(stanza: &Stanza) -> Option<Result<Self, String>> {
+        let version = Version::from_name(&stanza.tag)?;
+        Some(
+            Self::parse_ours(version, stanza)
+                .ok_or_else(|| format!("invalid {} stanza", version.name())),
+        )
     }
 
-    fn parse_ours(stanza: &Stanza) -> Option<Self> {
+    fn parse_ours(version: Version, stanza: &Stanza) -> Option<Self> {
         let [tag, enc] = &stanza.args[..] else {
             return None;
         };
         Some(Self {
+            version,
             tag: decode(tag)?,
             enc: EncappedKey::from_bytes(&decode::<65>(enc)?).ok()?,
             // A body of exactly 32 bytes, checked before decrypting, as the
@@ -72,7 +113,7 @@ impl Line {
     /// Whether this stanza is addressed to the key with this compressed
     /// point.
     pub fn matches(&self, compressed: &[u8; 33]) -> bool {
-        let expected = stanza_tag(&self.enc.to_bytes(), compressed);
+        let expected = stanza_tag(self.version, &self.enc.to_bytes(), compressed);
         self.tag.ct_eq(&expected).into()
     }
 
@@ -80,7 +121,8 @@ impl Line {
         let handle = KeyHandle {
             inner: Rc::new(RefCell::new(Inner { key, error: None })),
         };
-        match hpke_open::<TagKem>(&self.enc, &handle, LABEL.as_bytes(), &self.body) {
+        let label = self.version.label().as_bytes();
+        match hpke_open::<TagKem>(&self.enc, &handle, label, &self.body) {
             Ok(file_key) => Ok(FileKey::init_with_mut(|k| {
                 k.copy_from_slice(file_key.expose_secret())
             })),
@@ -94,17 +136,23 @@ impl Line {
     }
 }
 
+/// Canonical base64 alone, as the spec requires: the engine refuses padding
+/// and nonzero trailing bits.
 fn decode<const N: usize>(arg: &str) -> Option<[u8; N]> {
     BASE64_STANDARD_NO_PAD.decode(arg).ok()?.try_into().ok()
 }
 
 /// The first 4 bytes of HKDF-Extract-SHA-256(salt = the label, input = enc
-/// and the first 4 bytes of SHA-256 of the compressed recipient), as age's
-/// tag.Recipient.Tag computes them.
-pub fn stanza_tag(enc: &[u8], compressed: &[u8; 33]) -> [u8; 4] {
-    let mut ikm = enc.to_vec();
-    ikm.extend_from_slice(&Sha256::digest(compressed)[..4]);
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(LABEL.as_bytes()), &ikm);
+/// and SHA-256 of the compressed recipient), that hash cut to its first 4
+/// bytes for p256tag, as age's tag.Recipient.TagV2 and tag.Recipient.Tag
+/// compute them.
+fn stanza_tag(version: Version, enc: &[u8], compressed: &[u8; 33]) -> [u8; 4] {
+    let hash = Sha256::digest(compressed);
+    let hash = match version {
+        Version::V1 => &hash[..4],
+        Version::V2 => &hash[..],
+    };
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(version.label().as_bytes()), &[enc, hash].concat());
     prk[..4].try_into().expect("4 bytes")
 }
 
@@ -210,6 +258,8 @@ mod tests {
     use p256::elliptic_curve::sec1::ToSec1Point;
     use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
+    const VERSIONS: [Version; 2] = [Version::V1, Version::V2];
+
     struct Soft {
         secret: p256::SecretKey,
         public: [u8; 65],
@@ -264,89 +314,179 @@ mod tests {
         }
     }
 
-    /// A stanza as age 1.3 writes it for `to`.
-    fn seal(to: &Soft, file_key: &[u8; 16]) -> Stanza {
+    /// A stanza for `to` as age writes it: p256tagv2 as age 1.4 does, or
+    /// p256tag as age 1.3 did.
+    fn seal(version: Version, to: &Soft, file_key: &[u8; 16]) -> Stanza {
         let pk = <Kem as hpke::Kem>::PublicKey::from_bytes(&to.public).unwrap();
-        let (enc, body) =
-            hpke_seal::<Kem, _>(&pk, LABEL.as_bytes(), file_key, &mut UnwrapErr(SysRng));
+        let (enc, body) = hpke_seal::<Kem, _>(
+            &pk,
+            version.label().as_bytes(),
+            file_key,
+            &mut UnwrapErr(SysRng),
+        );
         let enc = enc.to_bytes();
         Stanza {
-            tag: STANZA_TAG.to_owned(),
+            tag: version.name().to_owned(),
             args: vec![
-                BASE64_STANDARD_NO_PAD.encode(stanza_tag(&enc, &to.compressed())),
+                BASE64_STANDARD_NO_PAD.encode(stanza_tag(version, &enc, &to.compressed())),
                 BASE64_STANDARD_NO_PAD.encode(enc),
             ],
             body,
         }
     }
 
+    /// A stanza from an age file's header.
+    fn stanza(name: &str, tag: &str, enc: &str, body: &str) -> Stanza {
+        Stanza {
+            tag: name.to_owned(),
+            args: vec![tag.to_owned(), enc.to_owned()],
+            body: BASE64_STANDARD_NO_PAD.decode(body).unwrap(),
+        }
+    }
+
+    /// From the headers of `age -r age1tag1qvrczr4fwn822ae7vwuf0um78056p8n6tl5mjudyf5gxttp282f3zeugqqv`,
+    /// that recipient being Soft::new(5)'s: age 1.4.0 wrote the p256tagv2
+    /// stanza, age 1.3.2 the p256tag one.
+    fn written_by_age() -> [Stanza; 2] {
+        [
+            stanza(
+                "p256tagv2",
+                "DKGS2A",
+                "BJmCYBqRKZ2mG0y00ZA5xEAAiwwJE9doI/mrCFH0/Tk7w99exXTxd6FzQQTynmhrpHtvzQejCoe48dpxyAm/SK0",
+                "Pu9ug9Clww+J1wzaSto4q+/DNeXJKXteG8sk1zfqkeY",
+            ),
+            stanza(
+                "p256tag",
+                "C18H1w",
+                "BOCWL6Q8Hln2l2Qlpe14duBMSvxkINSVgKC3LafMtuuaiW9H5QNQV9Yy4FVH2Y5owgNCkX07wW2+9f0OTlkQXdY",
+                "sYVjfM5UCfch5M50EW0CYSSS7xqLv1scbL5m9MVYYLw",
+            ),
+        ]
+    }
+
     #[test]
     fn opens_a_sealed_file_key() {
-        let mut key = Soft::new(3);
-        let line = Line::parse(&seal(&key, &[9; 16])).unwrap().unwrap();
-        assert!(line.matches(&key.compressed()));
-        let file_key = line.unwrap(&mut key).unwrap();
-        assert_eq!(file_key.expose_secret(), &[9; 16]);
+        for version in VERSIONS {
+            let mut key = Soft::new(3);
+            let line = Line::parse(&seal(version, &key, &[9; 16]))
+                .unwrap()
+                .unwrap();
+            assert!(line.matches(&key.compressed()));
+            let file_key = line.unwrap(&mut key).unwrap();
+            assert_eq!(file_key.expose_secret(), &[9; 16]);
+        }
     }
 
     #[test]
     fn a_key_that_steps_aside_says_so() {
         let key = Soft::new(3);
-        let line = Line::parse(&seal(&key, &[9; 16])).unwrap().unwrap();
+        let line = Line::parse(&seal(Version::V2, &key, &[9; 16]))
+            .unwrap()
+            .unwrap();
         let refusal = line.unwrap(&mut Away(key.public)).err().unwrap();
         assert_eq!(refusal, Refusal::Absent("no approver".to_owned()));
     }
 
     #[test]
     fn another_recipients_stanza_doesnt_match() {
-        let line = Line::parse(&seal(&Soft::new(3), &[9; 16]))
-            .unwrap()
-            .unwrap();
-        assert!(!line.matches(&Soft::new(4).compressed()));
+        for version in VERSIONS {
+            let line = Line::parse(&seal(version, &Soft::new(3), &[9; 16]))
+                .unwrap()
+                .unwrap();
+            assert!(!line.matches(&Soft::new(4).compressed()));
+        }
     }
 
     #[test]
-    fn opens_a_stanza_age_wrote() {
-        // From the header of `age -r age1tag1qvrczr4fwn822ae7vwuf0um78056p8n6tl5mjudyf5gxttp282f3zeugqqv`,
-        // age 1.3.2, that recipient being Soft::new(5)'s. HPKE's AEAD checks
-        // the file key it opens.
-        let stanza = Stanza {
-            tag: STANZA_TAG.to_owned(),
-            args: vec![
-                "C18H1w".to_owned(),
-                "BOCWL6Q8Hln2l2Qlpe14duBMSvxkINSVgKC3LafMtuuaiW9H5QNQV9Yy4FVH2Y5owgNCkX07wW2+9f0OTlkQXdY"
-                    .to_owned(),
-            ],
-            body: BASE64_STANDARD_NO_PAD
-                .decode("sYVjfM5UCfch5M50EW0CYSSS7xqLv1scbL5m9MVYYLw")
-                .unwrap(),
-        };
-        let mut key = Soft::new(5);
-        let line = Line::parse(&stanza).unwrap().unwrap();
-        assert!(line.matches(&key.compressed()));
+    fn opens_the_stanzas_age_wrote() {
+        // HPKE's AEAD checks the file key it opens, and so the label.
+        for stanza in written_by_age() {
+            let mut key = Soft::new(5);
+            let line = Line::parse(&stanza).unwrap().unwrap();
+            assert!(line.matches(&key.compressed()), "{}", stanza.tag);
+            assert!(!line.matches(&Soft::new(4).compressed()), "{}", stanza.tag);
+            line.unwrap(&mut key).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stanza_under_the_other_name_doesnt_match() {
+        // Each version takes its own label and hash for the tag.
+        for mut stanza in written_by_age() {
+            stanza.tag = match stanza.tag.as_str() {
+                "p256tagv2" => "p256tag",
+                _ => "p256tagv2",
+            }
+            .to_owned();
+            let line = Line::parse(&stanza).unwrap().unwrap();
+            assert!(!line.matches(&Soft::new(5).compressed()), "{}", stanza.tag);
+        }
+    }
+
+    #[test]
+    fn the_tag_matches_the_specs_example() {
+        // c2sp.org/age's example p256tagv2 stanza (C2SP pull request 402)
+        // for its example recipient, whose private key isn't published.
+        // v1.1.0's p256tag example is left out: age's own tag.Recipient.Tag
+        // gives that enc another tag.
+        let (_, recipient) =
+            bech32::decode("age1tag1qt8lw0ual6avlwmwatk888yqnmdamm7xfd0wak53ut6elz5c4swx2yqdj4e")
+                .unwrap();
+        let recipient: [u8; 33] = recipient.try_into().unwrap();
+        let line = Line::parse(&stanza(
+            "p256tagv2",
+            "idJmVA",
+            "BAoYvFAw3baxRfVmEsGXFQQDTWXQm+AoP36r8PPxWojy6MfRmVhDt8bnCCD7sq28S8RPaMzeILpNFwUHtjFygSo",
+            "J5WmO5MSY55Y8xcdjcAwNlD1nKb/atUHmJhHLiJlzjE",
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(line.matches(&recipient));
         assert!(!line.matches(&Soft::new(4).compressed()));
-        line.unwrap(&mut key).unwrap();
     }
 
     #[test]
     fn refuses_malformed_stanzas() {
-        let changed = |change: fn(&mut Stanza)| {
-            let mut stanza = seal(&Soft::new(3), &[9; 16]);
-            change(&mut stanza);
-            stanza
-        };
-        for stanza in [
-            changed(|s| {
-                s.body.pop();
-            }),
-            changed(|s| {
-                s.args.pop();
-            }),
-            changed(|s| s.args[0] = BASE64_STANDARD_NO_PAD.encode([1, 2, 3])),
-            changed(|s| s.args[1] = BASE64_STANDARD_NO_PAD.encode([4; 64])),
-        ] {
-            assert!(Line::parse(&stanza).unwrap().is_err());
+        for version in VERSIONS {
+            let changed = |change: fn(&mut Stanza)| {
+                let mut stanza = seal(version, &Soft::new(3), &[9; 16]);
+                change(&mut stanza);
+                stanza
+            };
+            for stanza in [
+                changed(|s| {
+                    s.body.pop();
+                }),
+                changed(|s| s.body.push(0)),
+                changed(|s| {
+                    s.args.pop();
+                }),
+                changed(|s| s.args.push("AAAAAA".to_owned())),
+                changed(|s| s.args[0] = BASE64_STANDARD_NO_PAD.encode([1, 2, 3])),
+                changed(|s| s.args[0] = BASE64_STANDARD_NO_PAD.encode([1, 2, 3, 4, 5])),
+                // Base64 that isn't canonical: padded, or with trailing bits.
+                changed(|s| s.args[0] = "AAAAAA==".to_owned()),
+                changed(|s| s.args[0] = "AAAAAB".to_owned()),
+                changed(|s| s.args[1].push('=')),
+                changed(|s| s.args[1] = BASE64_STANDARD_NO_PAD.encode([4; 64])),
+                // 65 bytes, but not a point on the curve.
+                changed(|s| s.args[1] = BASE64_STANDARD_NO_PAD.encode([4; 65])),
+                changed(|s| s.args[1] = BASE64_STANDARD_NO_PAD.encode(Soft::new(4).compressed())),
+            ] {
+                let error = Line::parse(&stanza).unwrap().err();
+                let expected = format!("invalid {} stanza", version.name());
+                assert_eq!(
+                    error.as_deref(),
+                    Some(expected.as_str()),
+                    "{:?}",
+                    stanza.args
+                );
+            }
         }
-        assert!(Line::parse(&changed(|s| s.tag = "X25519".to_owned())).is_none());
+        for name in ["X25519", "p256tagv3", "P256TAGV2", "mlkem768p256tagv2"] {
+            let mut stanza = seal(Version::V2, &Soft::new(3), &[9; 16]);
+            stanza.tag = name.to_owned();
+            assert!(Line::parse(&stanza).is_none(), "{name}");
+        }
     }
 }

@@ -30,7 +30,7 @@ sequenceDiagram
 
 With the signature, the TPM returns a ticket that opens every key of that approver in later sessions until the window ends, and never after a reboot. Within the window, any process of the user, and root, uses the keys without asking. With no approver in the SSH agent, the plugin steps aside, so age tries its other identities.
 
-The recipient is age's own `age1tag1…` (a P-256 key), so stock age 1.3 encrypts to it without the plugin.
+The recipient is age's own `age1tag1…` (a P-256 key), so stock age 1.3 or later encrypts to it without the plugin. The plugin decrypts both stanzas age writes for it: `p256tagv2` from age 1.4 on, and `p256tag` from age 1.3.
 
 ## Set it up on NixOS
 

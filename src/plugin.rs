@@ -1,6 +1,6 @@
-//! age's identity-v1 state machine: unwraps p256tag stanzas with the TPM
-//! key through vouchd, once an approver has signed, or while an approval
-//! is still open.
+//! age's identity-v1 state machine: unwraps p256tagv2 and p256tag stanzas
+//! with the TPM key through vouchd, once an approver has signed, or while
+//! an approval is still open.
 
 use std::{collections::HashMap, env, io};
 
@@ -17,7 +17,7 @@ use vouch::{
 
 use crate::{
     approval, client,
-    tag::{self, Ecdh, Line, Refusal},
+    tag::{Ecdh, Line, Refusal},
 };
 
 #[derive(Default)]
@@ -96,10 +96,10 @@ impl IdentityPluginV1 for Plugin {
             for (stanza_index, stanza) in stanzas.iter().enumerate() {
                 match Line::parse(stanza) {
                     None => {}
-                    Some(Err(())) => invalid.push(Error::Stanza {
+                    Some(Err(message)) => invalid.push(Error::Stanza {
                         file_index,
                         stanza_index,
-                        message: tag::INVALID.to_owned(),
+                        message,
                     }),
                     Some(Ok(line)) if found.is_none() => {
                         found = self
