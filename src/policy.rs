@@ -104,8 +104,9 @@ pub fn srk_template() -> Result<Public, String> {
         .map_err(failed("the storage key's template"))
 }
 
-/// A key's template, for the policy its approvers give it.
-pub fn key_template(policy: &[u8; 32]) -> Result<Public, String> {
+/// A key's public area, under the policy its approvers give it, with the
+/// point the TPM gave it: none in the template TPM2_Create takes.
+pub fn key_template(policy: &[u8; 32], point: EccPoint) -> Result<Public, String> {
     // No userWithAuth: the empty password authorises nothing, and only
     // the policy lets the TPM use the key.
     let attributes = ObjectAttributesBuilder::new()
@@ -132,7 +133,7 @@ pub fn key_template(policy: &[u8; 32]) -> Result<Public, String> {
         .with_object_attributes(attributes)
         .with_auth_policy(Digest::from_bytes(policy).map_err(failed("the key's policy"))?)
         .with_ecc_parameters(parameters)
-        .with_ecc_unique_identifier(EccPoint::default())
+        .with_ecc_unique_identifier(point)
         .build()
         .map_err(failed("the key's template"))
 }
@@ -292,7 +293,7 @@ mod tests {
         ];
         let policy = unhex(BRANCH_1).try_into().unwrap();
         assert_eq!(
-            marshalled(key_template(&policy).unwrap()),
+            marshalled(key_template(&policy, EccPoint::default()).unwrap()),
             expected.concat()
         );
     }

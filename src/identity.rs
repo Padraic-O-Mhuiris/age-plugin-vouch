@@ -21,8 +21,11 @@ use tss_esapi::{
     traits::{Marshall, UnMarshall},
 };
 
+use crate::policy;
+
 pub const PLUGIN_NAME: &str = "vouch";
 pub const INVALID: &str = "invalid vouch identity";
+pub const UNANSWERED: &str = "the TPM key doesn't answer to this identity's approvers";
 /// TPM2_PolicyOR takes at most 8 branches.
 pub const MAX_APPROVERS: usize = 8;
 const IDENTITY_HRP: Hrp = Hrp::parse_unchecked("age-plugin-vouch-");
@@ -39,6 +42,10 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// The identity, if its key answers to its approvers alone: it must be
+    /// the key vouchd makes for them, under their policy and with no
+    /// userWithAuth, which would let the empty password use it. Only its
+    /// point is its own.
     pub fn new(
         approvers: Vec<p256::PublicKey>,
         public: Public,
@@ -48,8 +55,11 @@ impl Identity {
             return Err(INVALID.to_owned());
         }
         let Public::Ecc { unique, .. } = &public else {
-            return Err(INVALID.to_owned());
+            return Err(UNANSWERED.to_owned());
         };
+        if public != policy::key_template(&policy::of(&approvers)?, unique.clone())? {
+            return Err(UNANSWERED.to_owned());
+        }
         let mut point = [4; 65];
         point[1..33].copy_from_slice(&left_pad(unique.x())?);
         point[33..].copy_from_slice(&left_pad(unique.y())?);
@@ -176,14 +186,11 @@ pub fn fingerprint(approver: &p256::PublicKey) -> String {
 mod tests {
     use super::*;
     use tss_esapi::{
-        attributes::ObjectAttributesBuilder,
-        interface_types::{
-            algorithm::{HashingAlgorithm, PublicAlgorithm},
-            ecc::EccCurve,
-        },
+        attributes::ObjectAttributes,
+        interface_types::{algorithm::HashingAlgorithm, ecc::EccCurve},
         structures::{
             EccParameter, EccPoint, EccScheme, HashScheme, KeyDerivationFunctionScheme,
-            PublicBuilder, PublicEccParametersBuilder,
+            PublicEccParameters, SymmetricDefinitionObject,
         },
     };
 
@@ -193,36 +200,128 @@ mod tests {
             .public_key()
     }
 
-    fn identity(approvers: Vec<p256::PublicKey>) -> Result<Identity, String> {
+    /// The key vouchd makes for these approvers, as the TPM gave point(9).
+    fn key(approvers: &[p256::PublicKey]) -> Public {
         let key = point(9).to_sec1_point(false);
-        let public = PublicBuilder::new()
-            .with_public_algorithm(PublicAlgorithm::Ecc)
-            .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
-            .with_object_attributes(
-                ObjectAttributesBuilder::new()
-                    .with_fixed_tpm(true)
-                    .with_fixed_parent(true)
-                    .with_decrypt(true)
-                    .build()
-                    .unwrap(),
-            )
-            .with_ecc_parameters(
-                PublicEccParametersBuilder::new()
-                    .with_ecc_scheme(EccScheme::EcDh(HashScheme::new(HashingAlgorithm::Sha256)))
-                    .with_curve(EccCurve::NistP256)
-                    .with_is_decryption_key(true)
-                    .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
-                    .build()
-                    .unwrap(),
-            )
-            .with_ecc_unique_identifier(EccPoint::new(
-                EccParameter::from_bytes(&key.as_bytes()[1..33]).unwrap(),
-                EccParameter::from_bytes(&key.as_bytes()[33..]).unwrap(),
-            ))
-            .build()
-            .unwrap();
-        let private = Private::from_bytes(&[7; 80]).unwrap();
-        Identity::new(approvers, public, private)
+        let point = EccPoint::new(
+            EccParameter::from_bytes(&key.as_bytes()[1..33]).unwrap(),
+            EccParameter::from_bytes(&key.as_bytes()[33..]).unwrap(),
+        );
+        policy::key_template(&policy::of(approvers).unwrap(), point).unwrap()
+    }
+
+    fn private() -> Private {
+        Private::from_bytes(&[7; 80]).unwrap()
+    }
+
+    fn identity(approvers: Vec<p256::PublicKey>) -> Result<Identity, String> {
+        let public = key(&approvers);
+        Identity::new(approvers, public, private())
+    }
+
+    /// The key for point(1), with one thing changed.
+    fn altered(change: impl FnOnce(&mut Public)) -> Result<Identity, String> {
+        let mut public = key(&[point(1)]);
+        change(&mut public);
+        Identity::new(vec![point(1)], public, private())
+    }
+
+    /// Identities that vouchd made on swtpm before the plugin checked
+    /// keys: for point(1), and for point(1) and point(2).
+    const MADE_FOR_1: &str = concat!(
+        "AGE-PLUGIN-VOUCH-1QGQSYMLS8W2FYSWWRKKAGDGEU6TQUZ59KSDXNGZUX2QS823TEC2EFJSKQP",
+        "UQQGCQPVQQYQ9JQQSXMTS5922NJ0HGG4XS5PDTZT5V205QTW5FGQANAMPH4Z7G8YY9MWQQZQQPJQ",
+        "QTQQPSQYQQYRH62S3D7G9SD0H6TXGZ7XHJSDAR556URQ9AWNRD5K2VCRDSGLWKKQPQRHLCLV9N0C",
+        "8NKKWSWL0AW3CR3N34KYASQ8QK40QU5YN98EV2CD4SQLSQYP9E54X0H9YSDLPK72YH2NWW2RP6MH",
+        "6NZZG3UV48A2CLGUM6EJH2XQQSW0RQWYWUXPAS3TYT3APTNYZHYRVLA29FNLFH3PTLX9KQQH4V34",
+        "8F5JHSPQ24DDLX96PRV5US6TWTT4SHD0SFCZM3JNF8L88R3T76TLE4R5Y52CJ4HS2HUX8FGPJ3M6",
+        "TTY0TRQ7PNDCAMWDHHNY4MLM",
+    );
+    const MADE_FOR_1_2: &str = concat!(
+        "AGE-PLUGIN-VOUCH-1QGPQYMLS8W2FYSWWRKKAGDGEU6TQUZ59KSDXNGZUX2QS823TEC2EFJSKQF",
+        "2S73CSQ0EAL97RMAGX43UH7EEPLVDPLDAC7MUR6GJYNZN9EZ8ZGQRCQQ3SQZCQQGQTYQPQHN65AF",
+        "L5XAYSV9D7D2CE3UYJ93P5Y7TX9TXL2M9G7W3AW07YPD5QQYQQRYQQKQQRQQGQQGZ55P2SRZ0L03",
+        "YVXAUYFHXJLYSEYUYJ6LDR5H8MAJU83SM5Q7CZFSQZPNALF6TAYK24GE04QJWZPX7R2QWTYM24Q7",
+        "YF6EPDSPD7KT69AR5XQPLQQGQFWYVVXHX67QA5VTJ44RN8KXL8FSEC4U9VA6R5Z6JCMZKAT28VSG",
+        "QPPLLJQHUPEWJQQ4R2CSZUHY9FE8P3GCY5MVARMRHMZF3AAP3ZCL8LWP7YEGSQP8K6WG6VMTP6EE",
+        "LJ3L3PEGM7C3XME8A2V4NE06G5U09RJZZ68XW0PDATWUAR94FRNT33HZ6E38WZ9HC7Y4M5XPRQQR",
+        "W",
+    );
+
+    #[test]
+    fn accepts_the_identities_vouchd_made() {
+        for (identity, approvers, recipient) in [
+            (
+                MADE_FOR_1,
+                vec![point(1)],
+                "age1tag1q0h62s3d7g9sd0h6txgz7xhjsdar556urq9awnrd5k2vcrdsglwkkkcxgqr",
+            ),
+            (
+                MADE_FOR_1_2,
+                vec![point(1), point(2)],
+                "age1tag1qf22q4gp38lhcjxrw7zymnf0jgvjwzfd0k36tna7ewrccd6q0vpyceeap9q",
+            ),
+        ] {
+            let identity = Identity::decode(identity).unwrap();
+            assert_eq!(identity.approvers, approvers);
+            assert_eq!(identity.recipient(), recipient);
+        }
+    }
+
+    #[test]
+    fn refuses_a_key_under_other_approvers() {
+        for (approvers, under) in [
+            (vec![point(1)], vec![point(2)]),
+            (vec![point(1), point(2)], vec![point(1)]),
+            (vec![point(1), point(2)], vec![point(2), point(1)]),
+        ] {
+            let public = key(&under);
+            let refused = Identity::new(approvers, public, private());
+            assert_eq!(refused.unwrap_err(), UNANSWERED);
+        }
+    }
+
+    #[test]
+    fn refuses_a_key_the_empty_password_opens() {
+        let refused = altered(|public| {
+            let Public::Ecc {
+                object_attributes, ..
+            } = public
+            else {
+                unreachable!()
+            };
+            // TPMA_OBJECT's userWithAuth.
+            *object_attributes = ObjectAttributes::from(u32::from(*object_attributes) | 1 << 6);
+            assert!(object_attributes.user_with_auth());
+        });
+        assert_eq!(refused.unwrap_err(), UNANSWERED);
+    }
+
+    #[test]
+    fn refuses_a_key_on_another_curve_or_name_algorithm() {
+        let refused = altered(|public| {
+            let Public::Ecc { parameters, .. } = public else {
+                unreachable!()
+            };
+            *parameters = PublicEccParameters::new(
+                SymmetricDefinitionObject::Null,
+                EccScheme::EcDh(HashScheme::new(HashingAlgorithm::Sha256)),
+                EccCurve::NistP384,
+                KeyDerivationFunctionScheme::Null,
+            );
+        });
+        assert_eq!(refused.unwrap_err(), UNANSWERED);
+        let refused = altered(|public| {
+            let Public::Ecc {
+                name_hashing_algorithm,
+                ..
+            } = public
+            else {
+                unreachable!()
+            };
+            *name_hashing_algorithm = HashingAlgorithm::Sha384;
+        });
+        assert_eq!(refused.unwrap_err(), UNANSWERED);
     }
 
     #[test]

@@ -149,7 +149,8 @@ fn generate(files: &[PathBuf], output: Option<&Path>) -> Result<()> {
         return Err("an approver is given twice".to_owned());
     }
     let (public, private) = client::create(&approvers)?;
-    let identity = Identity::new(approvers, public, private)?;
+    let identity = Identity::new(approvers, public, private)
+        .map_err(|e| format!("refusing vouchd's key: {e}"))?;
     let mut text = String::new();
     for approver in &identity.approvers {
         text += &format!("# approver: {}\n", fingerprint(approver));

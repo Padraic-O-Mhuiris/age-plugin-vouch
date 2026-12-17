@@ -73,13 +73,12 @@ impl<C: Callbacks<Error>> Ecdh for TpmKey<'_, C> {
 
 impl IdentityPluginV1 for Plugin {
     fn add_identity(&mut self, index: usize, plugin_name: &str, bytes: &[u8]) -> Result<(), Error> {
-        let identity = (plugin_name == PLUGIN_NAME)
-            .then(|| Identity::from_bytes(bytes).ok())
-            .flatten()
-            .ok_or_else(|| Error::Identity {
-                index,
-                message: INVALID.to_owned(),
-            })?;
+        let identity = if plugin_name == PLUGIN_NAME {
+            Identity::from_bytes(bytes)
+        } else {
+            Err(INVALID.to_owned())
+        }
+        .map_err(|message| Error::Identity { index, message })?;
         self.identities.push(identity);
         Ok(())
     }
