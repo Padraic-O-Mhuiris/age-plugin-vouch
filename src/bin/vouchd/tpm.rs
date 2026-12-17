@@ -67,7 +67,7 @@ impl Tpm {
 
     /// Makes a key that only these approvers' signatures let the TPM use.
     pub fn create(&mut self, approvers: &[p256::PublicKey]) -> Result<(Public, Private)> {
-        let public = policy::key_template(&policy::of(approvers)?)?;
+        let public = policy::key_template(&policy::of(approvers)?, EccPoint::default())?;
         let srk = self.srk;
         let key = self
             .ctx
