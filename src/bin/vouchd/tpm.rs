@@ -323,3 +323,123 @@ fn approver_public(approver: &p256::PublicKey) -> Result<Public> {
         .build()
         .map_err(failed("an approver's public key"))
 }
+
+/// Known answers: what the TPM sees of a vouch key, which no change may
+/// alter, since every key made already depends on it through its policy.
+/// The values are those vouchd sent swtpm and swtpm gave back, and
+/// tpm2-tools gives the same names and digests: tpm2_loadexternal of each
+/// approver's public area, and tpm2_policysigned and tpm2_policyor in a
+/// trial session.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tss_esapi::traits::Marshall;
+
+    /// The approvers whose secret scalars are [1; 32] and [2; 32].
+    fn approver(seed: u8) -> p256::PublicKey {
+        p256::SecretKey::from_slice(&[seed; 32])
+            .unwrap()
+            .public_key()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn unhex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn marshalled(public: Public) -> String {
+        hex(&public.marshall().unwrap())
+    }
+
+    /// The approvers' names, as TPM2_LoadExternal gives them.
+    const NAME_1: &str = "000bec359e0cffd8bddfc3c43ac1519d2a526530d3f3ba26ae35a3e85a707235ee3b";
+    const NAME_2: &str = "000bb5527726f13339657056cbd27f8030e68a89a33cb39ecb13cadc3152a094eb9e";
+    /// TPM2_PolicySigned by each approver.
+    const BRANCH_1: &str = "6dae142a95393ee8454d0a05ab12e8c53e805ba89403b3eec37a8bc839085db8";
+    const BRANCH_2: &str = "37d37aff0d35835b5da0bcef0417569bad619596aec578c3d3d3fd0469e3dc61";
+    /// TPM2_PolicyOR over both branches.
+    const EITHER: &str = "bcf54ea7f437490615be6ab198f0922c434279662acdf56ca8f3a3d73fc40b68";
+
+    #[test]
+    fn pins_an_approvers_public_area() {
+        let expected = [
+            "0023",     // TPM_ALG_ECC
+            "000b",     // nameAlg: SHA-256
+            "00040040", // userWithAuth, sign
+            "0000",     // no authPolicy
+            "0010",     // no symmetric algorithm
+            "0018000b", // ECDSA with SHA-256
+            "0003",     // NIST P-256
+            "0010",     // no KDF
+            "0020",
+            "6ff03b949241ce1dadd43519e6960e0a85b41a69a05c328103aa2bce1594ca16",
+            "0020",
+            "3c4f753a55bf01dc53f6c0b0c7eee78b40c6ff7d25a96e2282b989cef71c144a",
+        ];
+        assert_eq!(
+            marshalled(approver_public(&approver(1)).unwrap()),
+            expected.concat()
+        );
+    }
+
+    #[test]
+    fn pins_each_approvers_branch() {
+        assert_eq!(hex(&policy::signed(&unhex(NAME_1))), BRANCH_1);
+        assert_eq!(hex(&policy::signed(&unhex(NAME_2))), BRANCH_2);
+    }
+
+    #[test]
+    fn pins_the_policy_of_one_approver_and_of_two() {
+        let branch_1: [u8; 32] = unhex(BRANCH_1).try_into().unwrap();
+        let branch_2: [u8; 32] = unhex(BRANCH_2).try_into().unwrap();
+        assert_eq!(hex(&policy::policy(&[branch_1])), BRANCH_1);
+        assert_eq!(hex(&policy::policy(&[branch_1, branch_2])), EITHER);
+    }
+
+    #[test]
+    fn pins_the_storage_key_template() {
+        // objectAttributes: fixedTPM, fixedParent, sensitiveDataOrigin,
+        // userWithAuth, noDA, restricted, decrypt.
+        let expected = [
+            "0023",         // TPM_ALG_ECC
+            "000b",         // nameAlg: SHA-256
+            "00030472",     // objectAttributes
+            "0000",         // no authPolicy
+            "000600800043", // AES-128 in CFB mode
+            "0010",         // no scheme
+            "0003",         // NIST P-256
+            "0010",         // no KDF
+            "00000000",     // no point
+        ];
+        assert_eq!(marshalled(srk_template().unwrap()), expected.concat());
+    }
+
+    #[test]
+    fn pins_the_key_template() {
+        // objectAttributes: fixedTPM, fixedParent, sensitiveDataOrigin,
+        // adminWithPolicy, decrypt, and no userWithAuth.
+        let expected = [
+            "0023",     // TPM_ALG_ECC
+            "000b",     // nameAlg: SHA-256
+            "000200b2", // objectAttributes
+            "0020",     // authPolicy, of 32 bytes:
+            BRANCH_1,   // TPM2_PolicySigned by approver 1
+            "0010",     // no symmetric algorithm
+            "0019000b", // ECDH with SHA-256
+            "0003",     // NIST P-256
+            "0010",     // no KDF
+            "00000000", // no point
+        ];
+        let policy = unhex(BRANCH_1).try_into().unwrap();
+        assert_eq!(
+            marshalled(key_template(&policy).unwrap()),
+            expected.concat()
+        );
+    }
+}
