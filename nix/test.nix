@@ -4,7 +4,8 @@
 # age's other identities with no approver to ask, and is refused by the TPM
 # itself with no signature. It opens the stanzas both age 1.4 and age 1.3
 # write for its recipient. Only alice reaches vouchd, even once she opens its
-# socket to all.
+# socket to all. A client that sends nothing holds up no other, and beyond 8
+# clients at once vouchd is busy.
 # The plugin signs an approval only for the window the module writes.
 {
   pkgs,
@@ -165,8 +166,41 @@ pkgs.testers.runNixOSTest {
         journal = machine.succeed("journalctl -u vouchd")
         assert journal.count(" approved uid ") == 4, journal
         assert "used " in journal, journal
-        # vouchd dropped each approval past its window itself, so the TPM
-        # never refused a ticket.
-        assert "asking again" not in journal, journal
+
+    # Clients of alice's that connect to vouchd and send nothing, until
+    # vouchd hangs up on them.
+    def idle(*names):
+        for name in names:
+            hold = f"${pkgs.coreutils}/bin/touch /tmp/{name}; ${pkgs.coreutils}/bin/cat >/dev/null; ${pkgs.coreutils}/bin/touch /tmp/{name}.gone"
+            machine.succeed(f"systemd-run --uid=alice ${pkgs.socat}/bin/socat UNIX-CONNECT:/run/vouchd.sock SYSTEM:{shlex.quote(hold)}")
+        for name in names:
+            machine.wait_for_file(f"/tmp/{name}")
+
+    def gone(*names):
+        for name in names:
+            machine.wait_for_file(f"/tmp/{name}.gone")
+
+    with subtest("a client that sends nothing holds up no other"):
+        time.sleep(6)
+        idle("idle")
+        for command, says in [(f"SSH_AUTH_SOCK=~/approver.sock {decrypt}", "approved, open until"), (decrypt, "using the approval from")]:
+            start = time.monotonic()
+            out = alice(command)
+            took = time.monotonic() - start
+            assert "it-works" in out and says in out, out
+            assert took < 5, f"{command} took {took:.1f} s"
+        gone("idle")
+
+    with subtest("beyond 8 clients at once vouchd is busy, until they go"):
+        busy = [f"busy-{i}" for i in range(8)]
+        idle(*busy)
+        approve = f"SSH_AUTH_SOCK=~/approver.sock {decrypt}"
+        out = alice(approve, ok=False)
+        assert "vouchd is busy" in out, out
+        gone(*busy)
+        alice(approve)
+
+    with subtest("the TPM never refused a ticket: vouchd dropped each approval past its window first"):
+        machine.fail("journalctl -u vouchd | grep -q 'asking again'")
   '';
 }
