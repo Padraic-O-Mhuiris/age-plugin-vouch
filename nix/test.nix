@@ -3,7 +3,7 @@
 # no longer, which the TPM enforces, steps aside for age's other identities
 # with no approver to ask, and is refused by the TPM itself with no
 # signature. It opens the stanzas both age 1.4 and age 1.3 write for its
-# recipient. Only alice reaches the socket.
+# recipient. Only alice reaches vouchd, even once she opens its socket to all.
 # The plugin signs an approval only for the window the module writes.
 {
   pkgs,
@@ -72,8 +72,17 @@ pkgs.testers.runNixOSTest {
 
     with subtest("only alice reaches vouchd"):
         machine.succeed("cp /home/alice/approver.pub /tmp/approver.pub")
-        out = machine.fail("su -l bob -c 'age-plugin-vouch --generate --approver /tmp/approver.pub' 2>&1")
+        generate = "su -l bob -c 'age-plugin-vouch --generate --approver /tmp/approver.pub' 2>&1"
+        out = machine.fail(generate)
         assert "Permission denied" in out, out
+
+    with subtest("with its socket open to all, vouchd itself refuses bob"):
+        alice("chmod 666 /run/vouchd.sock")
+        out = machine.fail(generate)
+        alice("chmod 600 /run/vouchd.sock")
+        assert "vouchd serves only its socket's owner" in out, out
+        bob = machine.succeed("id -u bob").strip()
+        machine.wait_until_succeeds(f"journalctl -u vouchd | grep -q 'refused uid {bob} pid '")
 
     with subtest("vouch-generate makes a key for the configured approvers"):
         out = alice("vouch-generate")

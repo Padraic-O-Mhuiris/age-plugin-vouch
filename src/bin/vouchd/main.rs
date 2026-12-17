@@ -7,11 +7,15 @@ mod tpm;
 
 use std::{
     collections::HashMap,
-    env,
+    env, fmt, fs,
     io::{self, Read},
+    net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::net::{UnixListener, UnixStream},
+        unix::{
+            fs::MetadataExt,
+            net::{UnixListener, UnixStream},
+        },
     },
     process::{self, ExitCode},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,6 +35,11 @@ const REQUEST: Duration = Duration::from_secs(10);
 /// How long the approver may take to sign, its owner's approval included, at most:
 /// within a window, the TPM refuses a signature that comes after it.
 const PATIENCE: Duration = Duration::from_secs(120);
+/// How long a refused client may take to finish sending its request, which
+/// it sends as soon as it connects.
+const FAREWELL: Duration = Duration::from_secs(1);
+/// More than any request: what vouchd takes from a refused client, unread.
+const LEFTOVER: u64 = 128 * 1024;
 
 /// An approval the TPM keeps open, and when it was asked for and closes.
 struct Open {
@@ -74,38 +83,72 @@ fn clock(time: SystemTime) -> String {
         .to_string()
 }
 
-/// The peer's uid and pid, for the journal.
-fn peer(stream: &UnixStream) -> String {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: SO_PEERCRED fills a ucred of the length given.
-    let ok = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &raw mut len,
-        )
-    } == 0;
-    if ok {
-        format!("uid {} pid {}", cred.uid, cred.pid)
-    } else {
-        "an unknown peer".to_owned()
+/// A client, as SO_PEERCRED gives it.
+struct Peer(Option<libc::ucred>);
+
+impl Peer {
+    fn of(stream: &UnixStream) -> Self {
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: SO_PEERCRED fills a ucred of the length given.
+        let ok = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &raw mut len,
+            )
+        } == 0;
+        Self(ok.then_some(cred))
+    }
+
+    /// Whether vouchd serves this peer: its socket's owner, or root. The
+    /// socket's mode admits no one else, but its owner may change that.
+    fn admitted(&self, owner: libc::uid_t) -> bool {
+        self.0
+            .is_some_and(|cred| cred.uid == owner || cred.uid == 0)
     }
 }
 
+/// The peer's uid and pid, for the journal.
+impl fmt::Display for Peer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(cred) => write!(f, "uid {} pid {}", cred.uid, cred.pid),
+            None => f.write_str("an unknown peer"),
+        }
+    }
+}
+
+/// Answers a client vouchd won't serve. The client sends its request as
+/// soon as it connects, and a socket closed before then would fail its
+/// write and lose the answer, so vouchd takes what it sends, unread, until
+/// it hangs up or FAREWELL passes.
+fn refuse(mut stream: UnixStream, message: &str) {
+    if Message::Error(message.to_owned())
+        .write_to(&mut stream)
+        .is_err()
+    {
+        return;
+    }
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = io::copy(
+        &mut ByDeadline(&mut stream, Instant::now() + FAREWELL).take(LEFTOVER),
+        &mut io::sink(),
+    );
+}
+
 impl Service {
-    fn serve(&mut self, mut stream: UnixStream) -> Result<()> {
-        let who = peer(&stream);
+    fn serve(&mut self, mut stream: UnixStream, who: &str) -> Result<()> {
         let answer = match read_by(&mut stream, Instant::now() + REQUEST)? {
-            Message::Create { approvers } => Some(self.create(&approvers, &who)),
+            Message::Create { approvers } => Some(self.create(&approvers, who)),
             Message::Unwrap { identity, peer } => {
-                self.unwrap(&mut stream, &identity, &peer, &who).transpose()
+                self.unwrap(&mut stream, &identity, &peer, who).transpose()
             }
             _ => Some(Err("a request out of turn".to_owned())),
         };
@@ -274,6 +317,20 @@ fn listener() -> Result<UnixListener> {
     Ok(unsafe { UnixListener::from_raw_fd(3) })
 }
 
+/// The socket file's owner, the user systemd's SocketUser= names, whom
+/// vouchd serves.
+fn owner(listener: &UnixListener) -> Result<libc::uid_t> {
+    let address = listener
+        .local_addr()
+        .map_err(|e| format!("can't find its socket's path: {e}"))?;
+    let path = address
+        .as_pathname()
+        .ok_or("its socket has no path, so no owner")?;
+    fs::metadata(path)
+        .map(|file| file.uid())
+        .map_err(|e| format!("can't find {}'s owner: {e}", path.display()))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let window = match &args[..] {
@@ -290,8 +347,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let listener = match listener() {
-        Ok(listener) => listener,
+    let listening = listener().and_then(|listener| {
+        let owner = owner(&listener)?;
+        Ok((listener, owner))
+    });
+    let (listener, owner) = match listening {
+        Ok(listening) => listening,
         Err(e) => {
             eprintln!("vouchd: {e}");
             return ExitCode::FAILURE;
@@ -302,14 +363,43 @@ fn main() -> ExitCode {
         open: HashMap::new(),
     };
     for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
-                if let Err(e) = service.serve(stream) {
-                    eprintln!("{e}");
-                }
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(e) => {
+                eprintln!("accept: {e}");
+                continue;
             }
-            Err(e) => eprintln!("accept: {e}"),
+        };
+        let peer = Peer::of(&stream);
+        if peer.admitted(owner) {
+            if let Err(e) = service.serve(stream, &peer.to_string()) {
+                eprintln!("{e}");
+            }
+        } else {
+            let refusal = "vouchd serves only its socket's owner";
+            eprintln!("refused {peer}: {refusal}");
+            refuse(stream, refusal);
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admits_only_the_owner_and_root() {
+        let peer = |uid| {
+            Peer(Some(libc::ucred {
+                pid: 1,
+                uid,
+                gid: uid,
+            }))
+        };
+        assert!(peer(1000).admitted(1000));
+        assert!(peer(0).admitted(1000));
+        assert!(!peer(1001).admitted(1000));
+        assert!(!Peer(None).admitted(1000));
+    }
 }
