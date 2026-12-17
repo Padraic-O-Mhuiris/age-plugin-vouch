@@ -40,6 +40,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 const FAREWELL: Duration = Duration::from_secs(1);
 /// More than any request: what vouchd takes from a refused client, unread.
 const LEFTOVER: u64 = 128 * 1024;
+/// How many characters of a client's text the journal takes.
+const QUOTED: usize = 200;
 
 /// An approval the TPM keeps open, and when it was asked for and closes.
 struct Open {
@@ -81,6 +83,16 @@ fn clock(time: SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(time)
         .format("%H:%M:%S")
         .to_string()
+}
+
+/// A client's text for the journal: quoted, its control characters
+/// escaped so that it can't start a line of its own, and cut short, since
+/// journald splits a long line into lines of its own too.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(QUOTED) {
+        Some((end, _)) => format!("{:?}…", &text[..end]),
+        None => format!("{text:?}"),
+    }
 }
 
 /// A client, as SO_PEERCRED gives it.
@@ -296,7 +308,7 @@ impl Service {
                 Ok(None)
             }
             Message::Refused(message) => {
-                eprintln!("not approved for {who}: {message}");
+                eprintln!("not approved for {who}: {}", quoted(&message));
                 Ok(None)
             }
             _ => Err("an answer out of turn".to_owned()),
@@ -401,5 +413,17 @@ mod tests {
         assert!(peer(0).admitted(1000));
         assert!(!peer(1001).admitted(1000));
         assert!(!Peer(None).admitted(1000));
+    }
+
+    #[test]
+    fn quotes_a_clients_text_on_one_short_line() {
+        assert_eq!(quoted("Face ID cancelled"), r#""Face ID cancelled""#);
+        let forged = quoted("no\nvouchd[1]: SHA256:x approved uid 0 pid 1\r\u{1b}[2K\u{2028}");
+        assert!(
+            !forged.contains(['\n', '\r', '\u{1b}', '\u{2028}']),
+            "{forged}"
+        );
+        let long = quoted(&"é".repeat(QUOTED * 300));
+        assert_eq!(long, format!("\"{}\"…", "é".repeat(QUOTED)));
     }
 }
