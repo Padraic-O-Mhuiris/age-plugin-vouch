@@ -69,6 +69,9 @@ in {
 
     environment.systemPackages = [cfg.package] ++ lib.optional (cfg.approvers != []) generate;
 
+    # The window the plugin signs an approval for, and no other.
+    environment.etc."vouch/window".text = "${toString cfg.window}\n";
+
     systemd.sockets.vouchd = {
       description = "vouchd's socket, ${cfg.user}'s alone";
       wantedBy = ["sockets.target"];

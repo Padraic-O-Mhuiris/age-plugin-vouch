@@ -15,6 +15,9 @@ pub const SOCKET: &str = "/run/vouchd.sock";
 const MAX_FRAME: usize = 64 * 1024;
 /// The longest window the client signs for: an hour.
 pub const MAX_WINDOW: u32 = 3600;
+/// Where the NixOS module writes vouchd's window, root's file and readable
+/// by every user: the only window the client signs an approval for.
+pub const WINDOW_FILE: &str = "/etc/vouch/window";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Message {
@@ -190,17 +193,19 @@ pub fn approval_data(nonce: &[u8], window: u32) -> Vec<u8> {
     data
 }
 
-/// Whether `data` is an approval and nothing else: a 32-byte nonce, the
-/// size vouchd's SHA-256 sessions give, then an expiration of 0 or down
-/// to -MAX_WINDOW. The approver's key also logs in over SSH and could sign
-/// for ssh-keygen -Y, so it mustn't sign what vouchd could pass off as
-/// anything else: those blobs are 61 bytes or more, an approval 36.
-pub fn is_approval(data: &[u8]) -> bool {
+/// Whether `data` is an approval for `window` seconds and nothing else: a
+/// 32-byte nonce, the size vouchd's SHA-256 sessions give, then the
+/// expiration -window, for a window of at most MAX_WINDOW. The approver's
+/// key also logs in over SSH and could sign for ssh-keygen -Y, so it
+/// mustn't sign what vouchd could pass off as anything else: those blobs
+/// are 61 bytes or more, an approval 36. The window must be the one vouchd
+/// was configured with, so that whoever answers on the socket can't have
+/// an approval that lasts longer.
+pub fn is_approval(data: &[u8], window: u32) -> bool {
     let Some((nonce, expiration)) = data.split_last_chunk::<4>() else {
         return false;
     };
-    let expiration = i32::from_be_bytes(*expiration);
-    nonce.len() == 32 && (-(MAX_WINDOW as i32)..=0).contains(&expiration)
+    window <= MAX_WINDOW && nonce.len() == 32 && i32::from_be_bytes(*expiration) == -(window as i32)
 }
 
 #[cfg(test)]
@@ -277,9 +282,26 @@ mod tests {
 
     #[test]
     fn the_approval_vouchd_sends_is_one() {
-        assert!(is_approval(&approval_data(&[1; 32], 60)));
-        assert!(is_approval(&approval_data(&[1; 32], 0)));
-        assert!(is_approval(&approval_data(&[1; 32], MAX_WINDOW)));
+        assert!(is_approval(&approval_data(&[1; 32], 60), 60));
+        assert!(is_approval(&approval_data(&[1; 32], 0), 0));
+        assert!(is_approval(
+            &approval_data(&[1; 32], MAX_WINDOW),
+            MAX_WINDOW
+        ));
+    }
+
+    #[test]
+    fn refuses_an_approval_for_another_window() {
+        for (asked, configured) in [(61, 60), (MAX_WINDOW, 60), (59, 60), (0, 60), (1, 0)] {
+            assert!(!is_approval(&approval_data(&[1; 32], asked), configured));
+        }
+    }
+
+    #[test]
+    fn refuses_a_window_over_an_hour() {
+        for window in [MAX_WINDOW + 1, u32::MAX] {
+            assert!(!is_approval(&approval_data(&[1; 32], window), window));
+        }
     }
 
     #[test]
@@ -308,7 +330,7 @@ mod tests {
             sshsig,
             vec![1, 2, 3],
         ] {
-            assert!(!is_approval(&data));
+            assert!(!is_approval(&data, 60));
         }
     }
 }
