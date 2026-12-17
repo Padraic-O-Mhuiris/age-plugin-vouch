@@ -87,38 +87,7 @@ impl Tpm {
             let name = self.approver_name(approver)?;
             branches.push(policy::signed(name.value()));
         }
-        // No userWithAuth: the empty password authorises nothing, and only
-        // the policy lets the TPM use the key.
-        let attributes = ObjectAttributesBuilder::new()
-            .with_fixed_tpm(true)
-            .with_fixed_parent(true)
-            .with_sensitive_data_origin(true)
-            .with_decrypt(true)
-            .with_admin_with_policy(true)
-            .with_user_with_auth(false)
-            .build()
-            .map_err(failed("the key's attributes"))?;
-        let parameters = PublicEccParametersBuilder::new()
-            .with_ecc_scheme(EccScheme::EcDh(HashScheme::new(HashingAlgorithm::Sha256)))
-            .with_curve(EccCurve::NistP256)
-            .with_is_signing_key(false)
-            .with_is_decryption_key(true)
-            .with_restricted(false)
-            .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
-            .build()
-            .map_err(failed("the key's parameters"))?;
-        let public = PublicBuilder::new()
-            .with_public_algorithm(PublicAlgorithm::Ecc)
-            .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
-            .with_object_attributes(attributes)
-            .with_auth_policy(
-                Digest::from_bytes(&policy::policy(&branches))
-                    .map_err(failed("the key's policy"))?,
-            )
-            .with_ecc_parameters(parameters)
-            .with_ecc_unique_identifier(EccPoint::default())
-            .build()
-            .map_err(failed("the key's template"))?;
+        let public = key_template(&policy::policy(&branches))?;
         let srk = self.srk;
         let key = self
             .ctx
@@ -256,6 +225,16 @@ impl Tpm {
 /// The storage key, made afresh from a fixed template each time, so the TPM
 /// gives the same key and nothing is persisted.
 fn srk(ctx: &mut Context) -> Result<KeyHandle> {
+    let public = srk_template()?;
+    ctx.execute_with_nullauth_session(|ctx| {
+        ctx.create_primary(Hierarchy::Owner, public, None, None, None, None)
+    })
+    .map(|primary| primary.key_handle)
+    .map_err(failed("the TPM didn't make its storage key"))
+}
+
+/// The storage key's template.
+fn srk_template() -> Result<Public> {
     let attributes = ObjectAttributesBuilder::new()
         .with_fixed_tpm(true)
         .with_fixed_parent(true)
@@ -272,19 +251,47 @@ fn srk(ctx: &mut Context) -> Result<KeyHandle> {
     )
     .build()
     .map_err(failed("the storage key's parameters"))?;
-    let public = PublicBuilder::new()
+    PublicBuilder::new()
         .with_public_algorithm(PublicAlgorithm::Ecc)
         .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
         .with_object_attributes(attributes)
         .with_ecc_parameters(parameters)
         .with_ecc_unique_identifier(EccPoint::default())
         .build()
-        .map_err(failed("the storage key's template"))?;
-    ctx.execute_with_nullauth_session(|ctx| {
-        ctx.create_primary(Hierarchy::Owner, public, None, None, None, None)
-    })
-    .map(|primary| primary.key_handle)
-    .map_err(failed("the TPM didn't make its storage key"))
+        .map_err(failed("the storage key's template"))
+}
+
+/// A key's template, for the policy its approvers give it.
+fn key_template(policy: &[u8; 32]) -> Result<Public> {
+    // No userWithAuth: the empty password authorises nothing, and only
+    // the policy lets the TPM use the key.
+    let attributes = ObjectAttributesBuilder::new()
+        .with_fixed_tpm(true)
+        .with_fixed_parent(true)
+        .with_sensitive_data_origin(true)
+        .with_decrypt(true)
+        .with_admin_with_policy(true)
+        .with_user_with_auth(false)
+        .build()
+        .map_err(failed("the key's attributes"))?;
+    let parameters = PublicEccParametersBuilder::new()
+        .with_ecc_scheme(EccScheme::EcDh(HashScheme::new(HashingAlgorithm::Sha256)))
+        .with_curve(EccCurve::NistP256)
+        .with_is_signing_key(false)
+        .with_is_decryption_key(true)
+        .with_restricted(false)
+        .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
+        .build()
+        .map_err(failed("the key's parameters"))?;
+    PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::Ecc)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(attributes)
+        .with_auth_policy(Digest::from_bytes(policy).map_err(failed("the key's policy"))?)
+        .with_ecc_parameters(parameters)
+        .with_ecc_unique_identifier(EccPoint::default())
+        .build()
+        .map_err(failed("the key's template"))
 }
 
 /// An approver's public key, as the TPM checks its signatures. It loads in
