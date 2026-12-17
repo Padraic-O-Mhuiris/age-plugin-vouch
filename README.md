@@ -6,35 +6,9 @@ Root on the machine can't use the key alone: the TPM itself checks the approver'
 
 ## How it works
 
-The key is a P-256 key the TPM made and wrapped, under the policy `TPM2_PolicySigned` by its approvers' keys, or `TPM2_PolicyOR` over up to 8 of them. vouchd, a small service with access to the TPM and nothing else, runs each policy session. The plugin asks the SSH agent for the signature.
+The key is a P-256 key that the TPM made and wrapped, under a policy that only its approvers' signatures meet: `TPM2_PolicySigned` by one approver, or `TPM2_PolicyOR` over up to 8. vouchd, a sandboxed service, runs the TPM's side, and the plugin asks the SSH agent for the signature. Stock age 1.3 or later encrypts to the key's `age1tag1` recipient without the plugin.
 
-The identity holds the approvers' public keys and the wrapped key. Before the plugin writes or uses an identity, it checks that the key answers to those approvers alone: that its policy is theirs, and that no password opens it. That doesn't prove the key is in a TPM: only attestation would, `TPM2_Certify` by an attestation key that the TPM's endorsement key and its certificate vouch for.
-
-```mermaid
-sequenceDiagram
-  participant age as age and age-plugin-vouch
-  participant d as vouchd
-  participant tpm as TPM
-  participant agent as SSH agent
-  age->>d: use this key
-  d->>tpm: start a policy session
-  tpm-->>d: nonce
-  d->>age: sign the nonce
-  age->>agent: sign
-  agent-->>age: signature
-  age->>d: signature
-  d->>tpm: PolicySigned
-  tpm-->>d: a ticket
-  d->>tpm: ECDH
-  tpm-->>d: shared point
-  d-->>age: shared point
-```
-
-With the signature, the TPM returns a ticket that opens every key of that approver in later sessions until the approval expires. vouchd keeps its tickets in memory, so a reboot ends every approval vouchd holds. A ticket that root saves lasts until it expires or the TPM's timer stops: the TCG reference implementation binds a ticket to the TPM's time epoch, which changes only when the timer stops, as when the TPM loses power. So a suspend, or a reboot that keeps the TPM powered, may leave such a ticket open, and a TPM that doesn't follow the reference implementation may differ.
-
-With no approver in the SSH agent, the plugin steps aside, so age tries its other identities.
-
-The recipient is age's own `age1tag1…` (a P-256 key), so stock age 1.3 or later encrypts to it without the plugin. The plugin decrypts both stanzas age writes for it: `p256tagv2` from age 1.4 on, and `p256tag` from age 1.3.
+[ARCHITECTURE.md](ARCHITECTURE.md) explains how the parts work together and what must stay true.
 
 ## What an approval opens
 
