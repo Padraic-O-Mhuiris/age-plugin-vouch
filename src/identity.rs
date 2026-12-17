@@ -1,5 +1,8 @@
 //! A vouch identity: its approvers' public keys and a TPM key that answers
-//! to them. It holds no secret: the TPM wraps the key's private part.
+//! to them. The TPM wraps the key's private part, so the identity holds no
+//! secret while the TPM's state stays secret. Whoever extracts that state,
+//! as fault injection has from AMD's firmware TPM (faulTPM), can unwrap the
+//! key and decrypt offline, with no approval.
 //!
 //! Its bytes, version 2: 0x02, the number of approvers (1 to 8), each
 //! approver's compressed SEC1 point (33 bytes), then the key's marshalled

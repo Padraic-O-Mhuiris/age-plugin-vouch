@@ -1,9 +1,11 @@
 # vouchd: one user's way to the TPM for age keys that open only once an
-# approver's SSH key has signed. Its socket admits that user alone, and it
-# runs as a user of its own whose only access is /dev/tpmrm0, through the
-# tss group. An approver's signature over the TPM's nonce opens a key, and
-# keeps every key of that approver open for `window` seconds, which the TPM
-# enforces with a ticket.
+# approver's SSH key has signed. Its socket admits that user and root, and
+# it runs as a user of its own whose only access is /dev/tpmrm0, through
+# the tss group. An approver's signature over the TPM's nonce opens a key,
+# and the TPM's ticket keeps every key of that approver open for the
+# expiration the approver signed: `window` seconds when vouchd asks, and
+# longer if root has the approver sign a longer one (README.md, "What an
+# approval opens").
 {
   config,
   lib,
@@ -41,7 +43,7 @@ in {
     window = lib.mkOption {
       type = lib.types.ints.between 0 3600;
       default = 60;
-      description = "Seconds from an approval's request within which the approver must sign, and until which the approval stays open, for every key of its approver; 0 asks for each use.";
+      description = "Seconds from an approval's request within which the approver must sign, and the expiration vouchd has the approver sign, which keeps every key of that approver open that long; 0 asks for each use. It doesn't bound root, which can have the approver sign a longer expiration.";
     };
 
     approvers = lib.mkOption {
