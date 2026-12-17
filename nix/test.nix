@@ -1,9 +1,10 @@
 # vouchd and age-plugin-vouch against a software TPM: a key opens with an
 # approver's signature from alice's SSH agent, stays open for the window and
-# no longer, which the TPM enforces, steps aside for age's other identities
-# with no approver to ask, and is refused by the TPM itself with no
-# signature. It opens the stanzas both age 1.4 and age 1.3 write for its
-# recipient. Only alice reaches vouchd, even once she opens its socket to all.
+# no longer, which vouchd enforces before the TPM has to, steps aside for
+# age's other identities with no approver to ask, and is refused by the TPM
+# itself with no signature. It opens the stanzas both age 1.4 and age 1.3
+# write for its recipient. Only alice reaches vouchd, even once she opens its
+# socket to all.
 # The plugin signs an approval only for the window the module writes.
 {
   pkgs,
@@ -105,14 +106,13 @@ pkgs.testers.runNixOSTest {
         out = alice(decrypt)
         assert "it-works" in out and "using the approval from" in out, out
 
-    with subtest("past the window the TPM refuses the ticket, and with no approver the key steps aside"):
+    with subtest("past the window vouchd drops the approval, and with no approver the key steps aside"):
         time.sleep(6)
         out = alice(decrypt, ok=False)
         assert "no approver in this login's SSH agent" in out, out
         assert "no identity matched" in out, out
         out = alice("cat ~/id ~/plain >~/ids; age -d -i ~/ids ~/both.age")
         assert "both" in out, out
-        machine.succeed("journalctl -u vouchd | grep -q 'The policy has expired'")
 
     with subtest("another key's agent can't approve"):
         out = alice(f"SSH_AUTH_SOCK=~/other.sock {decrypt}", ok=False)
@@ -165,5 +165,8 @@ pkgs.testers.runNixOSTest {
         journal = machine.succeed("journalctl -u vouchd")
         assert journal.count(" approved uid ") == 4, journal
         assert "used " in journal, journal
+        # vouchd dropped each approval past its window itself, so the TPM
+        # never refused a ticket.
+        assert "asking again" not in journal, journal
   '';
 }

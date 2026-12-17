@@ -50,10 +50,54 @@ struct Open {
     until: SystemTime,
 }
 
+/// The approvals open, by approver name, each with the time its window
+/// closes on the boot clock: an approval opens every key of its approver.
+struct Approvals<T>(HashMap<Vec<u8>, (Duration, T)>);
+
+impl<T> Approvals<T> {
+    fn insert(&mut self, name: &[u8], closes: Duration, open: T) {
+        self.0.insert(name.to_vec(), (closes, open));
+    }
+
+    /// The approval open for `name` at `now`, and when its window closes.
+    /// One whose window has passed is dropped.
+    fn get(&mut self, name: &[u8], now: Duration) -> Option<(Duration, &T)> {
+        if self.0.get(name).is_some_and(|(closes, _)| *closes <= now) {
+            self.0.remove(name);
+        }
+        self.0.get(name).map(|(closes, open)| (*closes, open))
+    }
+
+    fn remove(&mut self, name: &[u8]) {
+        self.0.remove(name);
+    }
+
+    /// Drops every approval whose window has passed at `now`.
+    fn prune(&mut self, now: Duration) {
+        self.0.retain(|_, (closes, _)| now < *closes);
+    }
+}
+
 struct Service {
     window: u32,
-    /// By approver name: an approval opens every key of its approver.
-    open: HashMap<Vec<u8>, Open>,
+    open: Approvals<Open>,
+}
+
+/// The time since boot, time suspended included: CLOCK_BOOTTIME. Instant
+/// counts CLOCK_MONOTONIC, which stops while the machine is suspended.
+fn boottime() -> Result<Duration> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime fills the timespec given.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut now) } != 0 {
+        return Err(format!(
+            "can't read the boot clock: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(Duration::new(now.tv_sec as u64, now.tv_nsec as u32))
 }
 
 fn unix(time: SystemTime) -> i64 {
@@ -157,7 +201,9 @@ fn refuse(mut stream: UnixStream, message: &str) {
 
 impl Service {
     fn serve(&mut self, mut stream: UnixStream, who: &str) -> Result<()> {
-        let answer = match read_by(&mut stream, Instant::now() + REQUEST)? {
+        let request = read_by(&mut stream, Instant::now() + REQUEST)?;
+        self.open.prune(boottime()?);
+        let answer = match request {
             Message::Create { approvers } => Some(self.create(&approvers, who)),
             Message::Unwrap { identity, peer } => {
                 self.unwrap(&mut stream, &identity, &peer, who).transpose()
@@ -216,13 +262,20 @@ impl Service {
             .map(|name| policy::signed(name.value()))
             .collect();
 
-        // The TPM decides whether an approval is still open: it refuses a
-        // ticket past its timeout, which is then dropped.
+        // vouchd keeps an approval for its window on the boot clock, which
+        // counts time suspended, and no longer. The TPM decides too: it
+        // refuses a ticket past its timeout, which is then dropped.
         for (index, name) in names.iter().enumerate() {
-            let Some(open) = self.open.get(name.value()) else {
+            let Some((closes, open)) = self.open.get(name.value(), boottime()?) else {
                 continue;
             };
             let (session, policy) = tpm.session()?;
+            // The window may have closed while the TPM opened the session.
+            if closes <= boottime()? {
+                self.open.remove(name.value());
+                tpm.flush(session);
+                continue;
+            }
             match tpm.reuse(policy, &open.ticket, name) {
                 Ok(()) => {
                     tpm.or(policy, &branches)?;
@@ -247,6 +300,7 @@ impl Service {
         }
 
         let approved_at = SystemTime::now();
+        let asked = boottime()?;
         let deadline = Instant::now()
             + match self.window {
                 0 => PATIENCE,
@@ -279,7 +333,8 @@ impl Service {
                 );
                 if self.window > 0 {
                     self.open.insert(
-                        name.value().to_vec(),
+                        name.value(),
+                        asked + Duration::from_secs(self.window.into()),
                         Open {
                             ticket,
                             approved_at,
@@ -372,7 +427,7 @@ fn main() -> ExitCode {
     };
     let mut service = Service {
         window,
-        open: HashMap::new(),
+        open: Approvals(HashMap::new()),
     };
     for stream in listener.incoming() {
         let stream = match stream {
@@ -425,5 +480,31 @@ mod tests {
         );
         let long = quoted(&"é".repeat(QUOTED * 300));
         assert_eq!(long, format!("\"{}\"…", "é".repeat(QUOTED)));
+    }
+
+    #[test]
+    fn an_approval_closes_once_its_window_has_passed() {
+        let mut open = Approvals(HashMap::new());
+        open.insert(b"approver", Duration::from_secs(65), "ticket");
+        assert_eq!(
+            open.get(b"approver", Duration::from_secs(64)),
+            Some((Duration::from_secs(65), &"ticket"))
+        );
+        assert_eq!(open.get(b"approver", Duration::from_secs(65)), None);
+        assert!(open.0.is_empty());
+    }
+
+    #[test]
+    fn prune_drops_every_approval_closed() {
+        let mut open = Approvals(HashMap::new());
+        open.insert(b"first", Duration::from_secs(65), "first");
+        open.insert(b"second", Duration::from_secs(70), "second");
+        open.insert(b"third", Duration::from_secs(66), "third");
+        open.prune(Duration::from_secs(66));
+        assert_eq!(open.0.len(), 1);
+        assert_eq!(
+            open.get(b"second", Duration::from_secs(66)),
+            Some((Duration::from_secs(70), &"second"))
+        );
     }
 }
