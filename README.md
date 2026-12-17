@@ -58,7 +58,7 @@ The approver signs at step 6, and the plugin prints until when the approval stay
 - **The key can't be backed up.** Clearing the TPM loses it. Encrypt to another recipient as well, a classic one: age 1.4 won't mix the `age1tag1` recipient with a post-quantum one, such as `age-keygen` now makes by default. `age-keygen -pq=false` makes a classic key.
 - **The approvers are fixed when the key is made.** A new approver needs a new key, and the files re-encrypted to it.
 - **Only ECDSA P-256 keys approve,** because TPM 2.0 verifies no Ed25519 signature.
-- **The window is per approver.** `services.vouchd.window` sets it, 60 seconds by default; the approver must also sign within it. 0 asks for every use.
+- **The window is per approver.** `services.vouchd.window` sets it, 60 seconds by default; the approver must also sign within it. 0 asks for every use. The module writes it to `/etc/vouch/window`, and the plugin signs an approval for that window alone.
 - **tss-esapi is patched.** Its `policy_signed` can't ask the TPM for a ticket, so `nix/package.nix` adds one method to the vendored crate.
 - **It is tested against a software TPM** (`nix/test.nix`), not yet across TPM makers.
 

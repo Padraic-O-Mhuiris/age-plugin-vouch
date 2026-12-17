@@ -4,6 +4,7 @@
 # with no approver to ask, and is refused by the TPM itself with no
 # signature. It opens the stanzas both age 1.4 and age 1.3 write for its
 # recipient. Only alice reaches the socket.
+# The plugin signs an approval only for the window the module writes.
 {
   pkgs,
   module,
@@ -107,6 +108,26 @@ pkgs.testers.runNixOSTest {
     with subtest("another key's agent can't approve"):
         out = alice(f"SSH_AUTH_SOCK=~/other.sock {decrypt}", ok=False)
         assert "no approver in this login's SSH agent" in out, out
+
+    with subtest("the plugin signs an approval only for the window /etc/vouch/window sets"):
+        out = alice("cat /etc/vouch/window")
+        assert out.strip() == "5", out
+        # The module's file is a symlink into the store: set it aside and
+        # write another, as vouchd's window stays 5 seconds.
+        machine.succeed("mv /etc/vouch/window /etc/vouch/window.module")
+        for content, refusal in [
+            (None, "can't read the approval window from /etc/vouch/window"),
+            ("x", "/etc/vouch/window holds no window of 0 to 3600 seconds"),
+            ("3601", "/etc/vouch/window holds no window of 0 to 3600 seconds"),
+            ("4", "something other than an approval for 4 seconds, the window /etc/vouch/window sets"),
+            ("60", "something other than an approval for 60 seconds, the window /etc/vouch/window sets"),
+        ]:
+            if content is not None:
+                machine.succeed(f"echo {content} >/etc/vouch/window")
+            out = alice(f"SSH_AUTH_SOCK=~/approver.sock {decrypt}", ok=False)
+            assert refusal in out, out
+            assert "approve the signature" not in out, out
+        machine.succeed("mv -f /etc/vouch/window.module /etc/vouch/window")
 
     with subtest("with two approvers, either opens the key"):
         alice("age-plugin-vouch --generate --approver ~/approver.pub --approver ~/second.pub -o ~/id2")
