@@ -8,6 +8,8 @@ Root on the machine can't use the key alone: the TPM itself checks the approver'
 
 The key is a P-256 key the TPM made and wrapped, under the policy `TPM2_PolicySigned` by its approvers' keys, or `TPM2_PolicyOR` over up to 8 of them. vouchd, a small service with access to the TPM and nothing else, runs each policy session. The plugin asks the SSH agent for the signature.
 
+The identity holds the approvers' public keys and the wrapped key. Before the plugin writes or uses an identity, it checks that the key answers to those approvers alone: that its policy is theirs, and that no password opens it. That doesn't prove the key is in a TPM: only attestation would, `TPM2_Certify` by an attestation key that the TPM's endorsement key and its certificate vouch for.
+
 ```mermaid
 sequenceDiagram
   participant age as age and age-plugin-vouch
