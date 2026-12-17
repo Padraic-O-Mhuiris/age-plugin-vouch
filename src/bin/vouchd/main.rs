@@ -3,7 +3,6 @@
 //! signature over the TPM's nonce, uses them once one has signed, and keeps
 //! each approval open for a window, through the TPM's ticket.
 
-mod policy;
 mod tpm;
 
 use std::{
@@ -21,10 +20,11 @@ use std::{
 use tss_esapi::traits::Marshall;
 use vouch::{
     identity::{Identity, MAX_APPROVERS, fingerprint},
+    policy,
     proto::{self, MAX_WINDOW, Message},
 };
 
-use crate::tpm::{Result, Ticket, Tpm};
+use crate::tpm::{Result, Ticket, Tpm, approver_name};
 
 /// How long a client may take to send its request.
 const REQUEST: Duration = Duration::from_secs(10);
@@ -154,7 +154,7 @@ impl Service {
         let names = identity
             .approvers
             .iter()
-            .map(|a| tpm.approver_name(a))
+            .map(approver_name)
             .collect::<Result<Vec<_>>>()?;
         let branches: Vec<_> = names
             .iter()
